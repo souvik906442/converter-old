@@ -1609,7 +1609,11 @@ def main():
         root = TkinterDnD.Tk() if HAVE_DND else tk.Tk()
     except Exception:
         root = tk.Tk()
-    App(root)
+    app = App(root)
+    import sys
+    args = [a for a in sys.argv[1:] if os.path.exists(a)]
+    if args:                                  # files sent from PdfUnlock (or "Open with")
+        root.after(300, lambda: app.add_paths(args))
     root.mainloop()
 
 
