@@ -2,7 +2,7 @@ import io, os, re, struct, zlib, zipfile, threading, queue, time, tempfile, shut
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, font as tkfont
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageOps, ImageTk, ImageFilter
 
 Image.MAX_IMAGE_PIXELS = None
 try:
@@ -64,33 +64,61 @@ def comp(img, fmt, q):
     return buf.getvalue()
 
 
-def encode_fit(img, fmt, target):
-    cur = img
+def sharpen(im):
+    if im.mode not in ("RGB", "RGBA", "L"):
+        im = im.convert("RGBA")
+    return im.filter(ImageFilter.UnsharpMask(radius=1, percent=70, threshold=2))
+
+
+def upscale(im, k):
+    """HD upscale 2x/4x (প্রায় 32 MP পর্যন্ত)।"""
+    if k <= 1:
+        return im
+    if im.mode not in ("RGB", "RGBA", "L"):
+        im = im.convert("RGBA")
+    f = min(k, (32e6 / (im.width * im.height)) ** 0.5)
+    if f > 1:
+        im = im.resize((round(im.width * f), round(im.height * f)), Image.LANCZOS)
+    return sharpen(im)
+
+
+def encode_fit(img, fmt, target, qmin=30):
+    # quality qmin-এর নিচে নামানোর আগে pixel কমানো হয়, তারপর লেখার ধার ফেরানো হয়
+    if fmt != PNG:
+        first = comp(img, fmt, 92 if target > 0 else 90)
+        if target <= 0 or len(first) <= target:
+            return first
+
+    def best_q(im, lo, hi):
+        best = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            t = comp(im, fmt, mid)
+            if len(t) <= target:
+                best, lo = t, mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    cur, scale = img, 1.0
     for _ in range(14):
         if fmt == PNG:
-            b = comp(cur, PNG, 100)
-            if target <= 0 or len(b) <= target:
-                return b
+            at_min = comp(cur, PNG, 100)
+            if target <= 0 or len(at_min) <= target:
+                return at_min
         else:
-            b = comp(cur, fmt, 92 if target > 0 else 90)
-            if target <= 0 or len(b) <= target:
-                return b
-            lo, hi, best = 5, 92, None
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                t = comp(cur, fmt, mid)
-                if len(t) <= target:
-                    best = t
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
+            best = best_q(cur, qmin, 92)
             if best is not None:
                 return best
-        nw, nh = int(cur.width * 0.8), int(cur.height * 0.8)
-        if nw < 16 or nh < 16:
+            at_min = comp(cur, fmt, qmin)
+        scale *= max(0.5, min(0.92, (target / max(1, len(at_min))) ** 0.5 * 0.96))
+        nw, nh = round(img.width * scale), round(img.height * scale)
+        if nw < 32 or nh < 32:
             break
-        cur = cur.resize((nw, nh), Image.LANCZOS)
-    return comp(cur, fmt, 100 if fmt == PNG else 5)
+        cur = sharpen(img.resize((nw, nh), Image.LANCZOS))
+    if fmt == PNG:
+        return comp(cur, PNG, 100)
+    return best_q(cur, 5, qmin - 1) or comp(cur, fmt, 5)
 
 
 def pad_to(b, fmt, target):
@@ -278,11 +306,11 @@ def doc_pages(p, tmp):
     return files
 
 
-def file_pages(files):
+def file_pages(files, hd=1):
     for f in files:
         with Image.open(str(f)) as im:
             im.load()
-            yield im.copy()
+            yield upscale(im.copy(), hd)
 
 
 # ---------------- main conversion ----------------
@@ -296,13 +324,18 @@ def unique_path(outdir, name, ext):
     return p
 
 
-def pdf_pages(path):
+def render_page(pg, hd=1):
+    r = pg.rect
+    z = min(2.0 * hd, (4096.0 if hd > 1 else 3000.0) / max(r.width, r.height, 1))
+    pix = pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    return sharpen(im) if hd > 1 else im
+
+
+def pdf_pages(path, hd=1):
     with fitz.open(str(path)) as d:
         for pg in d:
-            r = pg.rect
-            z = min(2.0, 3000.0 / max(r.width, r.height, 1))
-            pix = pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
-            yield Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            yield render_page(pg, hd)
 
 
 _TR = getattr(Image, "Transpose", Image)
@@ -364,7 +397,7 @@ def image_pages(path, opts=None):
         im = resize_px(im, tw, th, opts.get("keep", True))
     elif max(im.size) > 6000:
         im.thumbnail((6000, 6000))
-    yield im
+    yield upscale(im, opts.get("hd", 1))
 
 
 def run(files, fmt, target, mode, outdir, say, prog, opts=None):
@@ -423,15 +456,16 @@ def run(files, fmt, target, mode, outdir, say, prog, opts=None):
             if n == 0:
                 continue
             try:
-                gen = (pdf_pages(p) if kind == "pdf" else
-                       file_pages(p) if kind == "files" else image_pages(p, opts))
+                hd = (opts or {}).get("hd", 1)
+                gen = (pdf_pages(p, hd) if kind == "pdf" else
+                       file_pages(p, hd) if kind == "files" else image_pages(p, opts))
                 pname = base if kind == "files" else p.name
                 for i, img in enumerate(gen):
                     say(f"প্রসেস হচ্ছে: {pname}" + (f" পাতা {i + 1}/{n}" if n > 1 else ""))
                     name = base + (f"_p{i + 1}" if n > 1 else "")
                     if bundle:
                         im = flatten(img)
-                        j = encode_fit(im, JPG, per)
+                        j = encode_fit(im, JPG, per, 25)
                         w, h = Image.open(io.BytesIO(j)).size
                         jpgs.append(j)
                         dims.append((w, h))
@@ -1273,6 +1307,191 @@ class PassportTab(ttk.Frame):
 
 # ---------------- GUI ----------------
 
+class PreviewWindow(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app, self.page, self.seq, self.after_id = app, 0, 0, None
+        self.img, self.scale, self.fitted, self.ox, self.oy = None, 1.0, True, 0, 0
+        self.cache, self.tmp = {}, Path(tempfile.mkdtemp(prefix="conv_pv_"))
+        self.lock, self.q = threading.Lock(), queue.Queue()
+        self.title("প্রিভিউ")
+        self.geometry("640x680")
+        self.configure(bg=BG)
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=6, pady=6)
+        ttk.Button(top, text="◀ আগের", command=lambda: self.step(-1)).pack(side="left")
+        ttk.Button(top, text="পরের ▶", command=lambda: self.step(1)).pack(side="left", padx=4)
+        ttk.Button(top, text="Fit", command=self.fit).pack(side="left")
+        ttk.Button(top, text="100%", command=lambda: self.zoom(1.0 / self.scale)).pack(side="left", padx=4)
+        self.info = ttk.Label(self, text="", wraplength=620)
+        self.info.pack(fill="x", padx=8)
+        self.cv = tk.Canvas(self, bg="black", highlightthickness=0)
+        self.cv.pack(fill="both", expand=True, padx=6, pady=6)
+        self.cv.bind("<Configure>", lambda e: self.fit() if self.fitted else self.draw())
+        self.cv.bind("<MouseWheel>", lambda e: self.zoom(1.25 if e.delta > 0 else 0.8, e.x, e.y))
+        self.cv.bind("<ButtonPress-1>", lambda e: setattr(self, "drag", (e.x, e.y)))
+        self.cv.bind("<B1-Motion>", self.pan)
+        self.cv.bind("<Double-Button-1>",
+                     lambda e: self.zoom(1.0 / self.scale, e.x, e.y) if self.fitted else self.fit())
+        self.bind("<Left>", lambda e: self.step(-1))
+        self.bind("<Right>", lambda e: self.step(1))
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh()
+        self.poll()
+
+    def close(self):
+        self.seq += 1
+        self.app.preview = None
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.destroy()
+
+    def step(self, d):
+        self.page = max(0, self.page + d)
+        self.fitted = True
+        self.refresh()
+
+    def refresh(self):
+        self.seq += 1
+        if self.after_id:
+            self.after_cancel(self.after_id)
+        self.after_id = self.after(500, self.start)
+
+    def start(self):
+        self.after_id = None
+        try:
+            fmt, target, mode, opts = self.app.settings()
+        except ValueError:
+            self.info.config(text="সাইজ সংখ্যায় লেখো")
+            return
+        self.info.config(text="প্রিভিউ বানানো হচ্ছে...")
+        threading.Thread(target=self.work, daemon=True,
+                         args=(self.seq, list(self.app.files), self.page, fmt, target, mode, opts)).start()
+
+    def source(self, f):
+        p = Path(f)
+        ext = p.suffix.lower()
+        if ext == ".pdf":
+            return "pdf", p
+        if ext not in OFFICE_EXT:
+            return "img", p
+        if f not in self.cache:
+            try:
+                self.cache[f] = "pdf", office_to_pdf(p, self.tmp)
+            except Exception:
+                if ext not in DOCRENDER_EXT:
+                    raise
+                self.cache[f] = "files", doc_pages(p, self.tmp)
+        return self.cache[f]
+
+    def work(self, seq, files, page, fmt, target, mode, opts):
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+        with self.lock:
+            if seq != self.seq:
+                return
+            try:
+                pages = []
+                for f in files:
+                    kind, p = self.source(f)
+                    if kind == "pdf":
+                        with fitz.open(str(p)) as d:
+                            pages += [(kind, p, i) for i in range(d.page_count)]
+                    elif kind == "files":
+                        pages += [(kind, x, 0) for x in p]
+                    else:
+                        pages.append((kind, p, 0))
+                if not pages:
+                    self.q.put((seq, None, 0, "আগে ফাইল যোগ করো"))
+                    return
+                page = min(page, len(pages) - 1)
+                kind, p, i = pages[page]
+                hd = opts.get("hd", 1)
+                if kind == "pdf":
+                    with fitz.open(str(p)) as d:
+                        im = render_page(d[i], hd)
+                elif kind == "files":
+                    im = next(file_pages([p], hd))
+                else:
+                    im = next(image_pages(p, opts))
+                if fmt in (PDF, DOCX):
+                    per = 0 if (target <= 0 or mode == 1) else max(
+                        2000, (target - (3500 if fmt == DOCX else 1500)) // len(pages))
+                    out = encode_fit(flatten(im), JPG, per, 25)
+                    note = " (এই পাতার আনুমানিক)"
+                else:
+                    out = encode_fit(prep(im, fmt), fmt, 0 if mode == 1 else target)
+                    if mode > 0:
+                        out = pad_to(out, fmt, target)
+                    note = ""
+                res = Image.open(io.BytesIO(out))
+                res.load()
+                self.q.put((seq, res, page, f"পাতা {page + 1}/{len(pages)} — {res.width} × {res.height} px, "
+                                            f"{max(1, len(out) // 1024)} KB{note}"))
+            except Exception as e:
+                self.q.put((seq, None, page, f"প্রিভিউ হয়নি: {e}"))
+
+    def poll(self):
+        try:
+            while True:
+                seq, im, page, text = self.q.get_nowait()
+                if seq != self.seq:
+                    continue
+                self.img, self.page = (flatten(im) if im else None), page
+                self.info.config(text=text)
+                if self.fitted:
+                    self.fit()
+                else:
+                    self.draw()
+        except queue.Empty:
+            pass
+        self.after(120, self.poll)
+
+    def fit(self):
+        self.fitted = True
+        if self.img:
+            cw, ch = self.cv.winfo_width(), self.cv.winfo_height()
+            self.scale = min(cw / self.img.width, ch / self.img.height)
+            self.ox = (cw - self.img.width * self.scale) / 2
+            self.oy = (ch - self.img.height * self.scale) / 2
+        self.draw()
+
+    def zoom(self, f, x=None, y=None):
+        if not self.img:
+            return
+        x = self.cv.winfo_width() / 2 if x is None else x
+        y = self.cv.winfo_height() / 2 if y is None else y
+        new = max(0.05, min(8.0, self.scale * f))
+        self.ox = x - (x - self.ox) * new / self.scale
+        self.oy = y - (y - self.oy) * new / self.scale
+        self.scale, self.fitted = new, False
+        self.draw()
+
+    def pan(self, e):
+        self.ox += e.x - self.drag[0]
+        self.oy += e.y - self.drag[1]
+        self.drag, self.fitted = (e.x, e.y), False
+        self.draw()
+
+    def draw(self):
+        self.cv.delete("all")
+        if not self.img:
+            return
+        s = self.scale
+        # শুধু দেখা যাচ্ছে এমন অংশটুকু বড় করা হয়
+        x0, y0 = max(0, int(-self.ox / s)), max(0, int(-self.oy / s))
+        x1 = min(self.img.width, int((self.cv.winfo_width() - self.ox) / s) + 1)
+        y1 = min(self.img.height, int((self.cv.winfo_height() - self.oy) / s) + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        part = self.img.crop((x0, y0, x1, y1)).resize(
+            (max(1, round((x1 - x0) * s)), max(1, round((y1 - y0) * s))), Image.BILINEAR)
+        self.photo = ImageTk.PhotoImage(part, master=self)
+        self.cv.create_image(self.ox + x0 * s, self.oy + y0 * s, anchor="nw", image=self.photo)
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1347,6 +1566,12 @@ class App:
         self.unit = ttk.Combobox(sf, values=["KB", "MB"], state="readonly", width=6)
         self.unit.current(0)
         self.unit.pack(side="left", padx=6)
+        self.preview = None
+        ttk.Label(sf, text="✨ HD Upscale:").pack(side="left", padx=(12, 4))
+        self.hd = ttk.Combobox(sf, values=["বন্ধ", "2x", "4x"], state="readonly", width=6)
+        self.hd.current(0)
+        self.hd.pack(side="left")
+        ttk.Button(sf, text="👁 প্রিভিউ", style="Blue.TButton", command=self.open_preview).pack(side="right")
 
         ttk.Label(conv, text="সাইজ মোড:").pack(anchor="w", **P)
         self.mode = ttk.Combobox(conv, values=MODES, state="readonly")
@@ -1378,6 +1603,10 @@ class App:
         ttk.Checkbutton(pf, text="Aspect ratio ঠিক রাখো", variable=self.keep).pack(anchor="w", padx=6)
         ttk.Button(pf, text="পিক্সেল বাদ দাও", command=self.clear_px).pack(anchor="w", padx=6, pady=4)
         self.update_crop_lbl()
+        for v in (self.size, self.out_w, self.out_h, self.keep):
+            v.trace_add("write", lambda *a: self.changed())
+        for c in (self.unit, self.hd, self.fmt, self.mode):
+            c.bind("<<ComboboxSelected>>", lambda e: self.changed())
 
         out_lbl = ttk.Label(conv, text="আউটপুট ফোল্ডার:")
         out_lbl.pack(anchor="w", **P)
@@ -1476,7 +1705,28 @@ class App:
         self.ops = []
         self.update_crop_lbl()
 
+    def open_preview(self):
+        if not self.files:
+            messagebox.showinfo("Converter", "আগে ফাইল যোগ করো")
+        elif self.preview:
+            self.preview.lift()
+            self.preview.refresh()
+        else:
+            self.preview = PreviewWindow(self)
+
+    def changed(self):
+        if getattr(self, "preview", None):
+            self.preview.refresh()
+
+    def settings(self):
+        t = self.size.get().strip().replace(",", ".")
+        target = int(float(t) * (1024 if self.unit.current() == 0 else 1048576)) if t else 0
+        opts = {"ops": list(self.ops), "crop": self.crop, "out_w": self._px(self.out_w),
+                "out_h": self._px(self.out_h), "keep": self.keep.get(), "hd": (1, 2, 4)[self.hd.current()]}
+        return self.fmt.current(), target, self.mode.current(), opts
+
     def update_crop_lbl(self):
+        self.changed()
         if self.crop is None:
             t = "ক্রপ: নেই (পুরো ছবি)"
         else:
@@ -1547,20 +1797,14 @@ class App:
         except Exception as e:
             messagebox.showinfo("Converter", f"এই ফোল্ডারে সেভ করা যাচ্ছে না:\n{e}\n\n'বদলাও' চেপে অন্য ফোল্ডার বাছো")
             return
-        fmt, mode = self.fmt.current(), self.mode.current()
-        target = 0
-        t = self.size.get().strip().replace(",", ".")
-        if t:
-            try:
-                target = int(float(t) * (1024 if self.unit.current() == 0 else 1048576))
-            except ValueError:
-                messagebox.showinfo("Converter", "সাইজ সংখ্যায় লেখো")
-                return
+        try:
+            fmt, target, mode, opts = self.settings()
+        except ValueError:
+            messagebox.showinfo("Converter", "সাইজ সংখ্যায় লেখো")
+            return
         if mode > 0 and target <= 0:
             messagebox.showinfo("Converter", "এই মোডে সাইজ লিখে দিতে হবে")
             return
-        opts = {"ops": list(self.ops), "crop": self.crop,
-                "out_w": self._px(self.out_w), "out_h": self._px(self.out_h), "keep": self.keep.get()}
         self.btn.state(["disabled"])
         threading.Thread(target=self.work, args=(list(self.files), fmt, target, mode, Path(self.outdir.get()), opts), daemon=True).start()
         self.poll()
