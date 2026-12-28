@@ -2,7 +2,7 @@ name: Build Windows EXE
 on:
   workflow_dispatch:
   push:
-    paths: ["main.py", "docrender.py", "passport.py", "embedded_key.py", "make_icon.py", "installer.iss", ".github/workflows/windows.yml"]
+    paths: ["main.py", "docrender.py", "passport.py", "make_icon.py", "installer.iss", ".github/workflows/windows.yml"]
 jobs:
   build:
     runs-on: windows-latest
@@ -11,26 +11,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install "numpy<2" pillow pillow-heif pymupdf pywin32 tkinterdnd2 pyinstaller mediapipe
+      - run: pip install "numpy<2" pillow pillow-heif pymupdf pywin32 tkinterdnd2 pyinstaller mediapipe onnxruntime==1.19.2
       - run: python make_icon.py
-      - name: Embed remove.bg key (optional secret REMOVEBG_KEY)
-        shell: pwsh
-        env:
-          REMOVEBG_KEY: ${{ secrets.REMOVEBG_KEY }}
-        run: |
-          if ($env:REMOVEBG_KEY) {
-            Set-Content -Path embedded_key.py -Value ('KEY = "' + $env:REMOVEBG_KEY.Trim() + '"') -Encoding ascii
-          }
       - name: Download offline background-removal model
         shell: pwsh
         continue-on-error: true
         run: Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite" -OutFile selfie_segmenter.tflite
+      - name: Download silueta model
+        shell: pwsh
+        run: Invoke-WebRequest -Uri "https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx" -OutFile silueta.onnx
       - name: Build EXE
         shell: pwsh
         run: |
           $extra = @()
+          $extra += "--add-data"; $extra += "silueta.onnx;."
           if (Test-Path selfie_segmenter.tflite) { $extra += "--add-data"; $extra += "selfie_segmenter.tflite;." }
-          pyinstaller --onefile --windowed --name Converter --icon icon.ico --collect-all tkinterdnd2 --collect-all pillow_heif --collect-all pymupdf --collect-all mediapipe @extra main.py
+          pyinstaller --onefile --windowed --name Converter --icon icon.ico --collect-all tkinterdnd2 --collect-all pillow_heif --collect-all pymupdf --collect-all mediapipe --collect-all onnxruntime @extra main.py
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
       - name: Build setup installer
