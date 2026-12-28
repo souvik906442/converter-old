@@ -1,14 +1,10 @@
 """Passport-photo logic (Python port of the Android PassportActivity): crop box maths,
-background removal (offline + remove.bg), background colour compositing and the A4 sheet.
+offline background removal, background colour compositing and the A4 sheet.
 No GUI code here, so it can be tested without Tk."""
 import io
 import json
 import os
-import re
 import sys
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -19,14 +15,9 @@ SIZES = [("35×45 mm", 413, 531), ("2×2 inch", 600, 600)]
 PAGE_W, PAGE_H, MARGIN, GAP = 2480, 3508, 59, 24      # A4 @ 300 DPI
 WHITE = (255, 255, 255)
 SKY = (135, 206, 235)
-REMOVEBG_URL = "https://api.remove.bg/v1.0/removebg"
 MODEL_NAME = "selfie_segmenter.tflite"
-
-try:                                   # written by the GitHub workflow from the REMOVEBG_KEY secret
-    from embedded_key import KEY as EMBEDDED_KEY
-except Exception:
-    EMBEDDED_KEY = ""
-EMBEDDED_KEY = (EMBEDDED_KEY or "").strip()
+SILUETA_NAME = "silueta.onnx"          # ভালো মানের মডেল (Android-এর মতো)
+_ort_session = None
 
 
 # ---------------- sheet geometry ----------------
@@ -133,72 +124,15 @@ def composite(fg, mask, bg, edge=50, is_alpha=False):
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
 
 
-# ---------------- remove.bg (online) ----------------
-
-def remove_bg_mask(img, key, url=REMOVEBG_URL, timeout=60):
-    """Send the cropped photo to remove.bg, return its alpha channel as a float mask."""
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, "JPEG", quality=95)
-    boundary = "----pp%d" % int(time.time() * 1000)
-    nl = b"\r\n"
-    body = b""
-    for k, v in (("size", "auto"), ("format", "png")):
-        body += (("--%s" % boundary).encode() + nl +
-                 ('Content-Disposition: form-data; name="%s"' % k).encode() + nl + nl + v.encode() + nl)
-    body += (("--%s" % boundary).encode() + nl +
-             b'Content-Disposition: form-data; name="image_file"; filename="photo.jpg"' + nl +
-             b"Content-Type: image/jpeg" + nl + nl + buf.getvalue() + nl +
-             ("--%s--" % boundary).encode() + nl)
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("X-Api-Key", key)
-    req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = r.read()
-    except urllib.error.HTTPError as e:
-        txt = e.read().decode("utf-8", "replace")
-        m = re.search(r'"title"\s*:\s*"([^"]*)"', txt)
-        raise RuntimeError("HTTP %d%s" % (e.code, (": " + m.group(1)) if m else ""))
-    try:
-        res = Image.open(io.BytesIO(data)).convert("RGBA")
-    except Exception:
-        raise RuntimeError("রেজাল্ট পড়া যায়নি")
-    if res.size != img.size:
-        res = res.resize(img.size, Image.BILINEAR)
-    return np.asarray(res.split()[3], dtype=np.float32) / 255.0
-
-
-def split_keys(raw):
-    return [k for k in re.split(r"[,;\s]+", raw or "") if k]
-
-
-def remove_bg_with_keys(img, keys, start=0, url=REMOVEBG_URL):
-    """Try keys in turn (quota 402 / key rejected 403 / rate limit 429 -> next key).
-    Returns (mask, index of the key that worked)."""
-    if not keys:
-        raise RuntimeError("আগে remove.bg API key বসাও")
-    start = start if 0 <= start < len(keys) else 0
-    err = ""
-    for n in range(len(keys)):
-        i = (start + n) % len(keys)
-        try:
-            return remove_bg_mask(img, keys[i], url), i
-        except Exception as e:
-            err = str(e) or e.__class__.__name__
-            if not (err.startswith("HTTP 402") or err.startswith("HTTP 403") or err.startswith("HTTP 429")):
-                raise RuntimeError(err)
-    raise RuntimeError(err + " (সব key চেষ্টা করা হয়েছে)")
-
-
 # ---------------- offline background removal ----------------
 
-def _model_file():
+def _model_file(name=MODEL_NAME):
     cands = []
     if getattr(sys, "_MEIPASS", None):
-        cands.append(Path(sys._MEIPASS) / MODEL_NAME)
-    cands += [Path(__file__).resolve().parent / MODEL_NAME, Path.cwd() / MODEL_NAME]
+        cands.append(Path(sys._MEIPASS) / name)
+    cands += [Path(__file__).resolve().parent / name, Path.cwd() / name]
     if getattr(sys, "frozen", False):
-        cands.append(Path(sys.executable).resolve().parent / MODEL_NAME)
+        cands.append(Path(sys.executable).resolve().parent / name)
     for c in cands:
         if c.exists():
             return str(c)
@@ -211,6 +145,24 @@ def _orient(m):
     bh, bw = max(1, h // 20), max(1, w // 20)
     border = np.concatenate([m[:bh].ravel(), m[-bh:].ravel(), m[:, :bw].ravel(), m[:, -bw:].ravel()])
     return 1.0 - m if border.mean() > 0.5 else m
+
+
+def _silueta_mask(rgb):
+    global _ort_session
+    model = _model_file(SILUETA_NAME)
+    if not model:
+        raise RuntimeError("silueta.onnx নেই")
+    if _ort_session is None:
+        import onnxruntime as ort
+        _ort_session = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
+    small = Image.fromarray(rgb).resize((320, 320), Image.BILINEAR)
+    x = np.asarray(small, dtype=np.float32) / 255.0
+    x = (x - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+    x = x.transpose(2, 0, 1)[None]
+    m = _ort_session.run(None, {_ort_session.get_inputs()[0].name: x})[0][0, 0]
+    m = (m - m.min()) / max(1e-6, float(m.max() - m.min()))
+    big = Image.fromarray((m * 255).astype(np.uint8), "L").resize((rgb.shape[1], rgb.shape[0]), Image.BILINEAR)
+    return np.asarray(big, dtype=np.float32) / 255.0
 
 
 def _mediapipe_mask(rgb):
@@ -251,19 +203,19 @@ def _grabcut_mask(rgb):
 
 def offline_mask(img):
     """Person mask for the whole image (float 0..1, longest side <= 1024).
-    Returns (mask, engine) with engine 'mediapipe' or 'grabcut'."""
+    Returns (mask, engine): 'silueta', 'mediapipe' or 'grabcut'."""
     im = img.convert("RGB")
     m = max(im.size)
     if m > 1024:
         im = im.resize((round(im.width * 1024 / m), round(im.height * 1024 / m)), Image.LANCZOS)
     rgb = np.asarray(im, dtype=np.uint8)
-    try:
-        return _mediapipe_mask(rgb), "mediapipe"
-    except Exception as e1:
+    errors = []
+    for name, fn in (("silueta", _silueta_mask), ("mediapipe", _mediapipe_mask), ("grabcut", _grabcut_mask)):
         try:
-            return _grabcut_mask(rgb), "grabcut"
-        except Exception as e2:
-            raise RuntimeError("অফলাইন মডেল চলেনি (%s / %s)" % (e1, e2))
+            return fn(rgb), name
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+    raise RuntimeError("অফলাইন মডেল চলেনি (%s)" % " / ".join(errors))
 
 
 # ---------------- settings ----------------

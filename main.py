@@ -886,10 +886,7 @@ class PassportTab(ttk.Frame):
         self.drag = None
         self.busy = False
         self.q = queue.Queue()
-        online = bool(passport.EMBEDDED_KEY) or bool(self.cfg.get("online"))
         self.size_idx = tk.IntVar(value=0)
-        self.engine = tk.IntVar(value=1 if online else 0)
-        self.key = tk.StringVar(value=self.cfg.get("key", ""))
         self.bg = tk.IntVar(value=0)
         self.edge = tk.DoubleVar(value=50.0)
         self.copies = tk.IntVar(value=21)
@@ -925,24 +922,6 @@ class PassportTab(ttk.Frame):
         for i, (n, w, h) in enumerate(passport.SIZES):
             ttk.Radiobutton(sf, text=f"{n}  ({w}×{h} px)", variable=self.size_idx, value=i,
                             command=self.on_size).pack(anchor="w", padx=6, pady=1)
-
-        ef = ttk.LabelFrame(right, text="ব্যাকগ্রাউন্ড রিমুভ")
-        ef.pack(fill="x", pady=(6, 0))
-        ttk.Radiobutton(ef, text="অফলাইন (কম্পিউটারেই)", variable=self.engine, value=0,
-                        command=self.on_engine).pack(anchor="w", padx=6, pady=1)
-        ttk.Radiobutton(ef, text="অনলাইন (remove.bg — ইন্টারনেট লাগবে)", variable=self.engine, value=1,
-                        command=self.on_engine).pack(anchor="w", padx=6, pady=1)
-        self.key_row = ttk.Frame(ef)
-        if passport.EMBEDDED_KEY:
-            ttk.Label(self.key_row, text="remove.bg key বিল্ডে বসানো আছে", wraplength=330).pack(anchor="w", padx=6)
-        else:
-            kr = ttk.Frame(self.key_row)
-            kr.pack(fill="x", padx=6)
-            ttk.Label(kr, text="API key:").pack(side="left")
-            ttk.Entry(kr, textvariable=self.key).pack(side="left", fill="x", expand=True, padx=4)
-            ttk.Label(self.key_row, text="remove.bg/api থেকে ফ্রি key (মাসে ৫০টা)। একাধিক key কমা দিয়ে লেখা যাবে।",
-                      wraplength=330, justify="left").pack(anchor="w", padx=6, pady=(0, 4))
-        self.on_engine(save=False)
 
         self.crop_btn = ttk.Button(right, text="ক্রপ করো ➜ ব্যাকগ্রাউন্ড বদলাও", style="Purple.TButton",
                                    command=self.do_crop)
@@ -1056,8 +1035,7 @@ class PassportTab(ttk.Frame):
         self.clear_result()
         self.status.set(f"ছবি: {im.width} × {im.height} px — মুখ ফ্রেমের মাঝে এনে ক্রপ করো")
         self.redraw()
-        if self.engine.get() == 0:
-            self.start_seg()
+        self.start_seg()
 
     # ---- crop frame drawing / mouse
     def geometry(self):
@@ -1138,17 +1116,6 @@ class PassportTab(ttk.Frame):
         self.clamp()
         self.redraw()
 
-    def on_engine(self, save=True):
-        if self.engine.get() == 1:
-            self.key_row.pack(fill="x", pady=(0, 2))
-        else:
-            self.key_row.pack_forget()
-        if save:
-            self.cfg["online"] = self.engine.get() == 1
-            passport.save_cfg(self.cfg)
-            if self.engine.get() == 0 and self.src is not None and self.seg is None:
-                self.start_seg()
-
     # ---- background removal
     def start_seg(self):
         self.seg = "run"
@@ -1167,9 +1134,6 @@ class PassportTab(ttk.Frame):
         if self.src is None:
             messagebox.showinfo("Converter", "আগে ছবি বাছাই করো")
             return
-        if self.engine.get() == 1:
-            self.online_crop()
-            return
         if self.seg is None:
             self.start_seg()
         if self.seg == "run":
@@ -1185,28 +1149,6 @@ class PassportTab(ttk.Frame):
             self.mask = passport.crop_mask(self.seg[0], self.src.size, box, pw, ph)
         self.finish()
 
-    def online_crop(self):
-        keys = passport.split_keys(passport.EMBEDDED_KEY or self.key.get())
-        if not keys:
-            messagebox.showinfo("Converter", "আগে remove.bg API key বসাও")
-            return
-        if not passport.EMBEDDED_KEY:
-            self.cfg["key"] = self.key.get().strip()
-            passport.save_cfg(self.cfg)
-        pw, ph = self.psize()
-        cropped = passport.crop_image(self.src, list(self.box), pw, ph)
-        start, gen = int(self.cfg.get("kidx", 0) or 0), self.seg_gen
-        self.set_busy(True)
-        self.status.set("remove.bg-তে পাঠানো হচ্ছে…")
-
-        def work():
-            try:
-                res = passport.remove_bg_with_keys(cropped, keys, start)
-            except Exception as e:
-                res = e
-            self.q.put(("online", gen, res, cropped))
-        threading.Thread(target=work, daemon=True).start()
-
     def _poll(self):
         try:
             while True:
@@ -1221,22 +1163,11 @@ class PassportTab(ttk.Frame):
                     else:
                         self.seg = res
                         self.status.set("ব্যাকগ্রাউন্ড বিশ্লেষণ শেষ" +
-                                        (" (সরল মোড — মডেল ফাইল পাওয়া যায়নি, মান কম হতে পারে)" if res[1] == "grabcut" else ""))
+                                        ("" if res[1] == "silueta" else " (ভালো মডেল চলেনি, মান কম হতে পারে)"))
                     if self.pending:
                         self.pending = False
                         self.set_busy(False)
                         self.do_crop()
-                elif ev[0] == "online":
-                    res = ev[2]
-                    self.set_busy(False)
-                    if isinstance(res, Exception):
-                        self.status.set(f"অনলাইন ব্যর্থ: {res}")
-                        messagebox.showinfo("Converter", f"অনলাইন ব্যর্থ: {res}")
-                    else:
-                        self.cfg["kidx"] = res[1]
-                        passport.save_cfg(self.cfg)
-                        self.cropped, self.mask, self.mask_alpha = ev[3], res[0], True
-                        self.finish()
         except queue.Empty:
             pass
         self.after(100, self._poll)
